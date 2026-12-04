@@ -79,7 +79,22 @@ logs/*.err.log
 # ─────────────────────────────────────────────────────────────────────────────
 # Notebooks  (training/exploration only; not production code)
 # ─────────────────────────────────────────────────────────────────────────────
-notebooks/
+notebooks/*
+# ...except the GPU training notebook for the robust counting model
+!notebooks/train_robust_detector.ipynb
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Downloaded base weights / encoders and training scratch (large, re-downloadable)
+# ─────────────────────────────────────────────────────────────────────────────
+/yolo*.pt
+/yoloe*.pt
+/mobileclip*.ts
+runs_train/
+output/eval/
+output/robust_fish.zip
+# Candidate counting models are kept out of git until one is chosen and evaluated
+models/fish_counter*.onnx
+!models/fish_counter.onnx
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Local Test & Debug Scripts (root-level scratch scripts only; keep tests/ tracked)

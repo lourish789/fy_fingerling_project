@@ -173,14 +173,42 @@ class FingerlingCounter:
         # contains onnxruntime but NOT torch or ultralytics).
         weights = str(self.weights_path or '')
         if weights.lower().endswith('.onnx'):
-            from models.onnx_detector import OnnxFingerlingDetector
-            self.detector = OnnxFingerlingDetector(
-                weights,
-                confidence_threshold=model_config.get('confidence_threshold', 0.5),
+            from models.onnx_detector import OnnxFingerlingDetector, TwoStageDetector
+            tiling = model_config.get('tiling', {}) or {}
+            common = dict(
                 iou_threshold=model_config.get('iou_threshold', 0.5),
                 num_threads=model_config.get('onnx_threads'),
-                size_consistency_enabled=bool(model_config.get('size_consistency_enabled', False)),
+                tile_size=tiling.get('tile_size', 640),
+                tile_overlap=tiling.get('overlap', 0.2),
             )
+            grader = OnnxFingerlingDetector(
+                weights,
+                confidence_threshold=model_config.get('confidence_threshold', 0.5),
+                size_consistency_enabled=bool(model_config.get('size_consistency_enabled', False)),
+                tiling_mode=tiling.get('video', 'off'),
+                **common,
+            )
+            counter_cfg = model_config.get('counter', {}) or {}
+            counter_path = counter_cfg.get('weights')
+            if counter_path and not Path(counter_path).is_absolute():
+                counter_path = str(REPO_ROOT / counter_path)
+            if counter_path and Path(counter_path).exists():
+                # Two-stage: robust counting model + original model for stage grading.
+                counting_model = OnnxFingerlingDetector(
+                    counter_path,
+                    confidence_threshold=counter_cfg.get('confidence_threshold', 0.35),
+                    tiling_mode=tiling.get('video', 'off'),
+                    **common,
+                )
+                self.detector = TwoStageDetector(
+                    counting_model,
+                    grader if counter_cfg.get('grade_stages', True) else None,
+                )
+            else:
+                if counter_path:
+                    print(f"Note: counter model {counter_path} not found; using {Path(weights).name} alone.")
+                self.detector = grader
+            self.image_tiling = tiling.get('images', 'auto')
         else:
             try:
                 from models.detector import FingerlingDetector
@@ -508,16 +536,34 @@ class FingerlingCounter:
             return None
         return (x1, y1, x2, y2)
 
-    def _detect_with_roi(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+    def _detect(self, frame: np.ndarray, tiled: Optional[bool]) -> List[Dict[str, Any]]:
+        if tiled is None:
+            return self.detector.detect(frame)
+        try:
+            return self.detector.detect(frame, tiled=tiled)
+        except TypeError:  # detectors without tiling support (PyTorch path, fallback)
+            return self.detector.detect(frame)
+
+    def _image_tiled(self, image: np.ndarray) -> Optional[bool]:
+        """Tiling decision for still images: model.tiling.images = on / off / auto."""
+        mode = str(getattr(self, 'image_tiling', 'auto')).lower()
+        if mode == 'on':
+            return True
+        if mode == 'off':
+            return False
+        tile = int((self.config.get('model', {}).get('tiling', {}) or {}).get('tile_size', 640))
+        return max(image.shape[:2]) >= 2 * tile
+
+    def _detect_with_roi(self, frame: np.ndarray, tiled: Optional[bool] = None) -> List[Dict[str, Any]]:
         """Run detector on configured channel ROI (if any) and map boxes back to full frame."""
         frame_h, frame_w = frame.shape[:2]
         roi = self._resolve_roi(frame_w, frame_h)
         if roi is None:
-            return self.detector.detect(frame)
+            return self._detect(frame, tiled)
 
         rx1, ry1, rx2, ry2 = roi
         cropped = frame[ry1:ry2, rx1:rx2]
-        detections = self.detector.detect(cropped)
+        detections = self._detect(cropped, tiled)
         mapped: List[Dict[str, Any]] = []
         for det in detections:
             d = dict(det)
@@ -573,8 +619,8 @@ class FingerlingCounter:
         Returns:
             Processing results dictionary.
         """
-        # Detect fingerlings
-        detections = self._detect_with_roi(image)
+        # Detect fingerlings (large photos of crowded fish are tiled; see config model.tiling)
+        detections = self._detect_with_roi(image, tiled=self._image_tiled(image))
         
         # Get class distribution
         size_dist: Dict[str, int] = {}

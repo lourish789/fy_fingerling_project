@@ -9,6 +9,11 @@
 > [docs/HATCHERY_DEPLOYMENT.md](docs/HATCHERY_DEPLOYMENT.md). The hosted Render free
 > tier below is a demo only: it is too slow to process real batch videos.
 
+> **Fish missed on other backgrounds, or crowded trays?** The original model only knows
+> one setup. See [docs/ROBUST_DETECTOR.md](docs/ROBUST_DETECTOR.md): measured results,
+> tiled counting for large photos, and a one-hour GPU notebook
+> (`notebooks/train_robust_detector.ipynb`) that trains the robust counting model.
+
 > **Web app & accounts (v2).** The dashboard is now a mobile-first installable web
 > app (`web/`) with sign-in (email/password or Google), per-user count history,
 > insights and an admin view. Every API route except `/api/health` needs a signed-in

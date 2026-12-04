@@ -62,11 +62,32 @@ class OnnxFingerlingDetector:
         class_names: Optional[List[str]] = None,
         num_threads: Optional[int] = None,
         size_consistency_enabled: bool = False,
+        tiling_mode: str = "off",
+        tile_size: int = 640,
+        tile_overlap: float = 0.2,
+        containment_threshold: float = 0.8,
+        max_detections: int = 10000,
     ):
+        """
+        Args:
+            tiling_mode: "off", "on", or "auto" (tile when the frame's long side is at
+                least twice tile_size, i.e. when shrinking it to the network input
+                would lose half the resolution of every fish).
+            tile_size: tile edge in source pixels.
+            tile_overlap: fraction of overlap between neighbouring tiles.
+            containment_threshold: after merging tiles, drop a box when this share
+                of it lies inside a higher-scoring box (fragments cut by tile edges).
+            max_detections: upper bound on detections returned per frame.
+        """
         self.confidence_threshold = confidence_threshold
         self.iou_threshold = iou_threshold
         self.input_size = input_size
         self.size_consistency_enabled = bool(size_consistency_enabled)
+        self.tiling_mode = (tiling_mode or "off").lower()
+        self.tile_size = int(tile_size)
+        self.tile_overlap = float(tile_overlap)
+        self.containment_threshold = float(containment_threshold)
+        self.max_detections = int(max_detections)
         self.class_names: List[str] = [
             _normalize_class_name(n) for n in (class_names or _DEFAULT_CLASS_NAMES)
         ]
@@ -89,7 +110,7 @@ class OnnxFingerlingDetector:
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         if num_threads is None:
-            resolved_threads = max(2, min(os.cpu_count() or 2, 4))
+            resolved_threads = max(2, os.cpu_count() or 2)
         else:
             resolved_threads = max(1, int(num_threads))
         opts.intra_op_num_threads = resolved_threads
@@ -119,7 +140,14 @@ class OnnxFingerlingDetector:
 
         inp = self.session.get_inputs()[0]
         self._input_name: str = inp.name
-        print(f"ONNX model loaded: {path.name}  |  classes: {self.class_names}")
+        # Model input size comes from the model itself when it is fixed.
+        if isinstance(inp.shape[-1], int) and inp.shape[-1] > 0:
+            self.input_size = int(inp.shape[-1])
+        self.dynamic_batch = not isinstance(inp.shape[0], int)
+        self.end2end = str(custom_meta.get("end2end", "False")).lower() == "true"
+        print(f"ONNX model loaded: {path.name}  |  classes: {self.class_names}"
+              f"  |  input {self.input_size}{'  |  dynamic batch' if self.dynamic_batch else ''}"
+              f"{'  |  end2end' if self.end2end else ''}")
 
     def get_class_keys(self) -> List[str]:
         return list(self.class_names)
@@ -166,6 +194,14 @@ class OnnxFingerlingDetector:
             nms_boxes = boxes
 
         x1, y1, x2, y2 = nms_boxes[:, 0], nms_boxes[:, 1], nms_boxes[:, 2], nms_boxes[:, 3]
+        if len(scores) > 200:
+            # Crowded scenes: OpenCV's C++ NMS is much faster than the Python loop.
+            # Boxes are shifted to the origin first (class offsets make them huge).
+            ox, oy = float(x1.min()), float(y1.min())
+            rects = np.stack([x1 - ox, y1 - oy, x2 - x1, y2 - y1], axis=1).astype(np.float64)
+            idx = cv2.dnn.NMSBoxes(rects.tolist(), scores.astype(float).tolist(), 0.0, self.iou_threshold)
+            idx = np.array(idx).reshape(-1)
+            return [int(i) for i in idx[np.argsort(-scores[idx], kind="stable")]]
         areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
         order = scores.argsort()[::-1]
         keep: List[int] = []
@@ -181,57 +217,168 @@ class OnnxFingerlingDetector:
             order = order[1:][iou < self.iou_threshold]
         return keep
 
-    def detect(self, frame: np.ndarray, preprocess: bool = True) -> List[Dict[str, Any]]:
-        orig_h, orig_w = frame.shape[:2]
-        blob, scale, pad_top, pad_left = self._preprocess(frame, apply_clahe=preprocess)
+    # ── Raw inference ──────────────────────────────────────────────────────
+    def _decode(self, pred: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """One image's raw output -> (boxes x1y1x2y2 in network pixels, scores, class ids)."""
+        if self.end2end:
+            # NMS-free export (e.g. YOLO26): (N, 6) = x1, y1, x2, y2, score, class
+            if pred.shape[0] == 6 and pred.shape[1] != 6:
+                pred = pred.T
+            return pred[:, :4].astype(np.float32), pred[:, 4], pred[:, 5].astype(int)
 
-        outputs = self.session.run(None, {self._input_name: blob})
-
-        # YOLOv8 output shape: [1, 4+nc, num_anchors]  (transposed in export)
-        pred = outputs[0]
-        if pred.ndim == 3:
-            pred = pred[0]  # remove batch dim → (4+nc, num_anchors) or (num_anchors, 4+nc)
+        # Standard export: (4+nc, anchors) -> (anchors, 4+nc)
         if pred.shape[0] < pred.shape[1]:
-            pred = pred.T  # ensure (num_anchors, 4+nc)
-
-        if pred.shape[0] == 0:
-            return []
-
-        boxes_raw = pred[:, :4]
+            pred = pred.T
+        cx, cy, bw, bh = pred[:, 0], pred[:, 1], pred[:, 2], pred[:, 3]
+        boxes = np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], axis=1)
         class_scores = pred[:, 4:]
+        return boxes, class_scores.max(axis=1), class_scores.argmax(axis=1)
 
-        # cx,cy,w,h → x1,y1,x2,y2
-        cx, cy, bw, bh = boxes_raw[:, 0], boxes_raw[:, 1], boxes_raw[:, 2], boxes_raw[:, 3]
-        x1p = cx - bw / 2
-        y1p = cy - bh / 2
-        x2p = cx + bw / 2
-        y2p = cy + bh / 2
+    def _predict_crops(self, crops: List[np.ndarray], apply_clahe: bool
+                       ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """
+        Run the network on several crops. Returns, per crop, candidate boxes in
+        that crop's pixel coordinates (above the confidence threshold, before NMS).
+        Crops are batched into one call when the model has a dynamic batch size.
+        """
+        preps = [self._preprocess(c, apply_clahe=apply_clahe) for c in crops]
+        outs: List[np.ndarray] = []
+        step = 8 if self.dynamic_batch else 1
+        for i in range(0, len(preps), step):
+            blob = np.concatenate([p[0] for p in preps[i:i + step]], axis=0)
+            out = self.session.run(None, {self._input_name: blob})[0]
+            outs.extend(out[j] for j in range(out.shape[0]))
 
-        max_scores = class_scores.max(axis=1)
-        class_ids = class_scores.argmax(axis=1)
-        mask = max_scores >= self.confidence_threshold
-        if not mask.any():
-            return []
+        results = []
+        for (_, scale, pad_top, pad_left), crop, pred in zip(preps, crops, outs):
+            boxes, scores, cls = self._decode(pred)
+            m = scores >= self.confidence_threshold
+            boxes, scores, cls = boxes[m], scores[m], cls[m]
+            h, w = crop.shape[:2]
+            boxes = boxes.copy()
+            boxes[:, [0, 2]] = np.clip((boxes[:, [0, 2]] - pad_left) / scale, 0, w)
+            boxes[:, [1, 3]] = np.clip((boxes[:, [1, 3]] - pad_top) / scale, 0, h)
+            results.append((boxes, scores, cls))
+        return results
 
-        boxes_f = np.stack([x1p, y1p, x2p, y2p], axis=1)[mask]
-        scores_f = max_scores[mask]
-        cls_ids_f = class_ids[mask]
+    def _tile_origins(self, h: int, w: int) -> List[Tuple[int, int]]:
+        t = self.tile_size
+        step = max(1, int(t * (1.0 - self.tile_overlap)))
 
-        keep = self._nms(boxes_f, scores_f, cls_ids_f)
+        def starts(n):
+            if n <= t:
+                return [0]
+            s = list(range(0, n - t + 1, step))
+            if s[-1] + t < n:
+                s.append(n - t)
+            return s
+
+        return [(y, x) for y in starts(h) for x in starts(w)]
+
+    def should_tile(self, frame: np.ndarray, tiled: Optional[bool] = None) -> bool:
+        if tiled is not None:
+            return bool(tiled)
+        if self.tiling_mode == "on":
+            return True
+        if self.tiling_mode == "auto":
+            return max(frame.shape[:2]) >= 2 * self.tile_size
+        return False
+
+    @staticmethod
+    def _drop_fragments(boxes: np.ndarray, truncated: np.ndarray, thresh: float = 0.6) -> np.ndarray:
+        """Mask of boxes to keep: a truncated box goes if most of it lies inside an untruncated one."""
+        keep = np.ones(len(boxes), bool)
+        whole = boxes[~truncated]
+        if not len(whole):
+            return keep
+        t_idx = np.flatnonzero(truncated)
+        for start in range(0, len(t_idx), 512):  # chunked: bounded memory with thousands of fish
+            ids = t_idx[start:start + 512]
+            t = boxes[ids]
+            ix = np.maximum(0, np.minimum(t[:, None, 2], whole[None, :, 2]) - np.maximum(t[:, None, 0], whole[None, :, 0]))
+            iy = np.maximum(0, np.minimum(t[:, None, 3], whole[None, :, 3]) - np.maximum(t[:, None, 1], whole[None, :, 1]))
+            area = np.maximum((t[:, 2] - t[:, 0]) * (t[:, 3] - t[:, 1]), 1e-6)
+            covered = (ix * iy / area[:, None]).max(axis=1) > thresh
+            keep[ids[covered]] = False
+        return keep
+
+    @staticmethod
+    def _suppress_contained(boxes: np.ndarray, order: List[int], thresh: float) -> List[int]:
+        """Drop a box when most of it lies inside a higher-scoring kept box (tile-seam fragments)."""
+        kept: List[int] = []
+        for i in order:
+            if kept:
+                k = boxes[kept]
+                b = boxes[i]
+                ix = np.maximum(0, np.minimum(k[:, 2], b[2]) - np.maximum(k[:, 0], b[0]))
+                iy = np.maximum(0, np.minimum(k[:, 3], b[3]) - np.maximum(k[:, 1], b[1]))
+                area = max((b[2] - b[0]) * (b[3] - b[1]), 1e-6)
+                if np.any(ix * iy / area > thresh):
+                    continue
+            kept.append(i)
+        return kept
+
+    def detect(self, frame: np.ndarray, preprocess: bool = True,
+               tiled: Optional[bool] = None) -> List[Dict[str, Any]]:
+        """
+        Detect fish in a frame.
+
+        With tiling, the frame is also cut into overlapping tiles at native
+        resolution, so small fish in large or crowded images keep enough pixels
+        to be detected. Candidates from the whole frame and every tile are then
+        merged with class-agnostic NMS plus removal of fragments that sit inside
+        a fuller box (a fish cut by a tile edge).
+        """
+        orig_h, orig_w = frame.shape[:2]
+        if self.should_tile(frame, tiled):
+            origins = self._tile_origins(orig_h, orig_w)
+            crops = [frame] + [frame[y:y + self.tile_size, x:x + self.tile_size] for y, x in origins]
+            offsets = [(0, 0)] + origins
+            parts = self._predict_crops(crops, apply_clahe=preprocess)
+            all_boxes, all_scores, all_cls, all_trunc = [], [], [], []
+            for crop, (oy, ox), (b, s, c) in zip(crops, offsets, parts):
+                if not len(b):
+                    continue
+                ch, cw = crop.shape[:2]
+                m = 2.0  # px: a box this close to an interior tile edge was cut by it
+                trunc = (((b[:, 0] <= m) & (ox > 0)) | ((b[:, 1] <= m) & (oy > 0))
+                         | ((b[:, 2] >= cw - m) & (ox + cw < orig_w))
+                         | ((b[:, 3] >= ch - m) & (oy + ch < orig_h)))
+                all_boxes.append(b + np.array([ox, oy, ox, oy], dtype=np.float32))
+                all_scores.append(s)
+                all_cls.append(c)
+                all_trunc.append(trunc)
+            if not all_boxes:
+                return []
+            boxes_f = np.concatenate(all_boxes)
+            scores_f = np.concatenate(all_scores)
+            cls_ids_f = np.concatenate(all_cls)
+            trunc_f = np.concatenate(all_trunc)
+            # A fragment cut by a tile edge must not survive, or win, against the
+            # complete fish seen by the whole frame or the neighbouring tile.
+            valid = self._drop_fragments(boxes_f, trunc_f)
+            boxes_f, scores_f, cls_ids_f = boxes_f[valid], scores_f[valid], cls_ids_f[valid]
+            if not len(boxes_f):
+                return []
+            keep = self._nms(boxes_f, scores_f, None)  # agnostic: one fish, one box
+            keep = self._suppress_contained(boxes_f, keep, self.containment_threshold)
+        else:
+            boxes_f, scores_f, cls_ids_f = self._predict_crops([frame], apply_clahe=preprocess)[0]
+            if not len(boxes_f):
+                return []
+            keep = self._nms(boxes_f, scores_f, cls_ids_f)
+
+        keep = keep[: self.max_detections]
         detections: List[Dict[str, Any]] = []
 
         for idx in keep:
             bx1, by1, bx2, by2 = boxes_f[idx]
-            # Undo letterbox
-            bx1 = (bx1 - pad_left) / scale
-            by1 = (by1 - pad_top) / scale
-            bx2 = (bx2 - pad_left) / scale
-            by2 = (by2 - pad_top) / scale
-
             x1 = int(np.clip(bx1, 0, orig_w - 1))
             y1 = int(np.clip(by1, 0, orig_h - 1))
             x2 = int(np.clip(bx2, 0, orig_w))
             y2 = int(np.clip(by2, 0, orig_h))
+            if x2 <= x1 or y2 <= y1:
+                continue
 
             cls_id = int(cls_ids_f[idx])
             raw_name = (
@@ -319,6 +466,61 @@ class OnnxFingerlingDetector:
                 d["class_color"] = CLASS_COLORS.get(new_cls, CLASS_COLORS["unknown"])
 
         return detections
+
+
+class TwoStageDetector:
+    """
+    Counting and grading kept apart.
+
+    * `counter` finds fish. It can be a single-class model trained on varied
+      backgrounds and crowded scenes (models/fish_counter.onnx), so counting
+      does not depend on how well the scene matches one training setup.
+    * `grader` is the original 3-class stage model (fingerling / post-fingerling
+      / juvenile). Each counted fish takes the stage of the grader box it
+      overlaps most (IoU >= match_iou). Fish the grader does not recognise are
+      still counted, with stage "unknown".
+
+    Grading by apparent size is only meaningful at the camera height used for
+    the grader's training data, so it can be switched off (grader=None), in
+    which case every fish is reported as "unknown" stage.
+    """
+
+    def __init__(self, counter: "OnnxFingerlingDetector", grader: Optional["OnnxFingerlingDetector"],
+                 match_iou: float = 0.3):
+        self.counter = counter
+        self.grader = grader
+        self.match_iou = match_iou
+        self.confidence_threshold = counter.confidence_threshold
+        self.iou_threshold = counter.iou_threshold
+
+    def get_class_keys(self) -> List[str]:
+        return self.grader.get_class_keys() if self.grader else list(_DEFAULT_CLASS_NAMES)
+
+    def detect(self, frame: np.ndarray, preprocess: bool = True,
+               tiled: Optional[bool] = None) -> List[Dict[str, Any]]:
+        fish = self.counter.detect(frame, preprocess=preprocess, tiled=tiled)
+        graded = (self.grader.detect(frame, preprocess=preprocess, tiled=tiled)
+                  if self.grader and fish else [])
+        gboxes = np.array([g["bbox"] for g in graded], dtype=float).reshape(-1, 4)
+        used = np.zeros(len(graded), bool)
+        for d in sorted(fish, key=lambda d: -d["confidence"]):
+            stage = "unknown"
+            if len(graded):
+                b = d["bbox"]
+                ix = np.maximum(0, np.minimum(gboxes[:, 2], b[2]) - np.maximum(gboxes[:, 0], b[0]))
+                iy = np.maximum(0, np.minimum(gboxes[:, 3], b[3]) - np.maximum(gboxes[:, 1], b[1]))
+                inter = ix * iy
+                union = ((b[2] - b[0]) * (b[3] - b[1])
+                         + (gboxes[:, 2] - gboxes[:, 0]) * (gboxes[:, 3] - gboxes[:, 1]) - inter)
+                iou = np.where(used, 0.0, inter / np.maximum(union, 1e-9))
+                j = int(np.argmax(iou))
+                if iou[j] >= self.match_iou:
+                    used[j] = True
+                    stage = graded[j]["class_name"]
+            d["class_name"] = stage
+            d["class_display_name"] = _display_name(stage)
+            d["class_color"] = CLASS_COLORS.get(stage, CLASS_COLORS["unknown"])
+        return fish
 
 
 class _FallbackDetector:

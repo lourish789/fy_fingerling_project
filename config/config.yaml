@@ -9,7 +9,22 @@ model:
   confidence_threshold: 0.50
   iou_threshold: 0.50
   device: "auto"  # "auto", "cuda", "cpu"
-  onnx_threads: null  # null = auto (2-4 CPU threads); set an integer to override
+  onnx_threads: null  # null = all CPU cores; set an integer to override
+  # Robust counting model (two-stage). When this file exists, it finds the fish
+  # and models/best.onnx only grades them into stages; fish it can't grade are
+  # counted as "unknown". Train it with notebooks/train_robust_detector.ipynb
+  # (see docs/ROBUST_DETECTOR.md). Until then the original model is used alone.
+  counter:
+    weights: "models/fish_counter.onnx"
+    confidence_threshold: 0.35   # re-tune with scripts/evaluate_detector.py after training
+    grade_stages: true
+  # Tiled inference: cuts large images into overlapping tiles at full resolution
+  # so small fish in crowded scenes are not lost when the image is shrunk.
+  tiling:
+    images: "auto"   # still photos: auto = tile when the long side >= 2 x tile_size
+    video: "off"     # live video: tiling multiplies CPU cost per frame; "auto"/"on" for dense scenes
+    tile_size: 640
+    overlap: 0.2
   size_consistency_enabled: false  # Keep false for PyTorch/ONNX metric parity
   dark_surface_filter:
     enabled: false
