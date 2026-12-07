@@ -16,8 +16,10 @@ model:
   # (see docs/ROBUST_DETECTOR.md). Until then the original model is used alone.
   counter:
     weights: "models/fish_counter.onnx"
-    confidence_threshold: 0.35   # re-tune with scripts/evaluate_detector.py after training
+    confidence_threshold: 0.30   # tuned 2026-12-04, see docs/ROBUST_DETECTOR.md
     grade_stages: true
+    clahe: false     # trained on raw images; CLAHE costs it recall (the grader keeps CLAHE)
+    video: false     # live video keeps the validated channel model; true = use this model too
   # Tiled inference: cuts large images into overlapping tiles at full resolution
   # so small fish in crowded scenes are not lost when the image is shrunk.
   tiling:
@@ -25,6 +27,9 @@ model:
     video: "off"     # live video: tiling multiplies CPU cost per frame; "auto"/"on" for dense scenes
     tile_size: 640
     overlap: 0.2
+    # Counting model only: in "auto", tile only if the fish found on the whole image are
+    # shorter than this many network pixels (the model was trained on fish of ~40-500 px).
+    adaptive_min_fish_px: 30
   size_consistency_enabled: false  # Keep false for PyTorch/ONNX metric parity
   dark_surface_filter:
     enabled: false

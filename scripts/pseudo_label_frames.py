@@ -43,7 +43,9 @@ def main():
     ap.add_argument("--min-fish", type=int, default=1, help="skip frames with fewer fish than this")
     args = ap.parse_args()
 
-    det = OnnxFingerlingDetector(str(args.model), confidence_threshold=args.conf, tiling_mode="auto")
+    # Same settings as the app uses for the counting model: no CLAHE, adaptive tiling.
+    det = OnnxFingerlingDetector(str(args.model), confidence_threshold=args.conf, tiling_mode="auto",
+                                 clahe=False, adaptive_min_fish_px=30)
     for sub in ("images", "labels", "review"):
         (args.out / sub).mkdir(parents=True, exist_ok=True)
 

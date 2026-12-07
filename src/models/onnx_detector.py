@@ -11,6 +11,7 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import os
 import cv2
 import numpy as np
@@ -67,6 +68,10 @@ class OnnxFingerlingDetector:
         tile_overlap: float = 0.2,
         containment_threshold: float = 0.8,
         max_detections: int = 10000,
+        clahe: bool = True,
+        adaptive_min_fish_px: Optional[float] = None,
+        adaptive_target_px: float = 50.0,
+        adaptive_keep_whole_frac: Optional[float] = 0.5,
     ):
         """
         Args:
@@ -78,6 +83,21 @@ class OnnxFingerlingDetector:
             containment_threshold: after merging tiles, drop a box when this share
                 of it lies inside a higher-scoring box (fragments cut by tile edges).
             max_detections: upper bound on detections returned per frame.
+            clahe: apply CLAHE contrast enhancement before inference. Use it only for
+                models trained on CLAHE-like input: the original grader was, the
+                robust counting model was trained on raw images and loses recall with it.
+            adaptive_min_fish_px: makes "auto" tiling adaptive. The whole frame is
+                detected first, and tiles are added only when the fish found are
+                shorter than this (in network-input pixels). A
+                model that already sees the fish well is not slowed down, or
+                confused by fish shown far larger than it was trained on.
+            adaptive_target_px: in adaptive mode the tile size is chosen so that the
+                fish reach the network at about this length (the size the model
+                learned), instead of a fixed tile_size that can magnify them too much.
+            adaptive_keep_whole_frac: when adaptive tiling is used, keep from the
+                whole-frame pass only boxes at least this fraction of the tile size
+                (fish too big for a tile). Its small, loose boxes otherwise survive
+                NMS next to the sharper tile boxes and over-count (measured: 8%).
         """
         self.confidence_threshold = confidence_threshold
         self.iou_threshold = iou_threshold
@@ -88,6 +108,11 @@ class OnnxFingerlingDetector:
         self.tile_overlap = float(tile_overlap)
         self.containment_threshold = float(containment_threshold)
         self.max_detections = int(max_detections)
+        self.clahe = bool(clahe)
+        self.adaptive_min_fish_px = float(adaptive_min_fish_px) if adaptive_min_fish_px else None
+        self.adaptive_target_px = float(adaptive_target_px)
+        self.adaptive_keep_whole_frac = adaptive_keep_whole_frac
+        self.last_tiled = False  # whether the last detect() call used tiles
         self.class_names: List[str] = [
             _normalize_class_name(n) for n in (class_names or _DEFAULT_CLASS_NAMES)
         ]
@@ -125,7 +150,6 @@ class OnnxFingerlingDetector:
         meta = self.session.get_modelmeta()
         custom_meta = meta.custom_metadata_map if meta else {}
         if "names" in custom_meta:
-            import ast
             try:
                 names_dict = ast.literal_eval(custom_meta["names"])
                 if isinstance(names_dict, dict):
@@ -143,6 +167,11 @@ class OnnxFingerlingDetector:
         # Model input size comes from the model itself when it is fixed.
         if isinstance(inp.shape[-1], int) and inp.shape[-1] > 0:
             self.input_size = int(inp.shape[-1])
+        else:  # dynamic height/width (export with dynamic=True): use the training size
+            try:
+                self.input_size = int(ast.literal_eval(custom_meta.get("imgsz", "None"))[-1])
+            except Exception:
+                pass
         self.dynamic_batch = not isinstance(inp.shape[0], int)
         self.end2end = str(custom_meta.get("end2end", "False")).lower() == "true"
         print(f"ONNX model loaded: {path.name}  |  classes: {self.class_names}"
@@ -261,8 +290,8 @@ class OnnxFingerlingDetector:
             results.append((boxes, scores, cls))
         return results
 
-    def _tile_origins(self, h: int, w: int) -> List[Tuple[int, int]]:
-        t = self.tile_size
+    def _tile_origins(self, h: int, w: int, t: Optional[int] = None) -> List[Tuple[int, int]]:
+        t = int(t or self.tile_size)
         step = max(1, int(t * (1.0 - self.tile_overlap)))
 
         def starts(n):
@@ -275,14 +304,45 @@ class OnnxFingerlingDetector:
 
         return [(y, x) for y in starts(h) for x in starts(w)]
 
-    def should_tile(self, frame: np.ndarray, tiled: Optional[bool] = None) -> bool:
-        if tiled is not None:
+    def should_tile(self, frame: np.ndarray, tiled: Any = None) -> bool:
+        """tiled: True / False, or None / "auto" to follow tiling_mode / auto.
+
+        In adaptive auto mode this says whether tiling is *possible* (large frame);
+        detect() then decides from the fish sizes found on the whole frame.
+        """
+        if tiled is not None and tiled != "auto":
             return bool(tiled)
-        if self.tiling_mode == "on":
+        mode = "auto" if tiled == "auto" else self.tiling_mode
+        if mode == "on":
             return True
-        if self.tiling_mode == "auto":
+        if mode == "auto":
             return max(frame.shape[:2]) >= 2 * self.tile_size
         return False
+
+    def _is_adaptive(self, tiled: Any) -> bool:
+        mode = "auto" if tiled == "auto" else (self.tiling_mode if tiled is None else None)
+        return mode == "auto" and bool(getattr(self, "adaptive_min_fish_px", None))
+
+    def _adaptive_tile_size(self, frame: np.ndarray, part) -> Optional[int]:
+        """Adaptive auto: None when the whole-frame pass is enough, else the tile size to use.
+
+        Tiles are needed when the fish found on the whole frame are small at network
+        scale. When none are found the image is not tiled: on empty scenes tiles
+        only add false fish (measured), and fish small enough to be missed
+        entirely on the whole frame still leave some detections to size from. The tile is then sized so the fish reach the
+        network at about adaptive_target_px: tiles that are too small magnify the
+        fish beyond what the model learned and it starts splitting them.
+        """
+        b, s, c = part
+        if not len(b):
+            return None
+        keep = self._nms(b, s, c)
+        length = float(np.median(np.maximum(b[keep, 2] - b[keep, 0], b[keep, 3] - b[keep, 1])))
+        long_side = max(frame.shape[:2])
+        if length * self.input_size / long_side >= self.adaptive_min_fish_px:
+            return None
+        t = int(round(self.input_size * length / self.adaptive_target_px))
+        return int(np.clip(t, self.tile_size, max(self.tile_size, long_side // 2)))
 
     @staticmethod
     def _drop_fragments(boxes: np.ndarray, truncated: np.ndarray, thresh: float = 0.6) -> np.ndarray:
@@ -319,9 +379,10 @@ class OnnxFingerlingDetector:
         return kept
 
     def detect(self, frame: np.ndarray, preprocess: bool = True,
-               tiled: Optional[bool] = None) -> List[Dict[str, Any]]:
+               tiled: Any = None, tile_size: Optional[int] = None) -> List[Dict[str, Any]]:
         """
-        Detect fish in a frame.
+        Detect fish in a frame. tiled: True / False, or None / "auto" (see should_tile).
+        tile_size overrides the configured tile size for this call.
 
         With tiling, the frame is also cut into overlapping tiles at native
         resolution, so small fish in large or crowded images keep enough pixels
@@ -330,11 +391,31 @@ class OnnxFingerlingDetector:
         a fuller box (a fish cut by a tile edge).
         """
         orig_h, orig_w = frame.shape[:2]
-        if self.should_tile(frame, tiled):
-            origins = self._tile_origins(orig_h, orig_w)
-            crops = [frame] + [frame[y:y + self.tile_size, x:x + self.tile_size] for y, x in origins]
+        preprocess = bool(preprocess) and getattr(self, "clahe", True)
+        use_tiles = self.should_tile(frame, tiled)
+        whole, t = None, int(tile_size or self.tile_size)
+        if use_tiles and self._is_adaptive(tiled):
+            whole = self._predict_crops([frame], apply_clahe=preprocess)[0]
+            t = self._adaptive_tile_size(frame, whole)
+            use_tiles = t is not None
+            frac = getattr(self, "adaptive_keep_whole_frac", None)
+            if use_tiles and frac and len(whole[0]):
+                # The tiles see the small fish better; from the shrunken whole frame keep
+                # only fish too large for a tile, so loose low-res boxes don't double-count.
+                wb, ws, wc = whole
+                big = np.maximum(wb[:, 2] - wb[:, 0], wb[:, 3] - wb[:, 1]) >= frac * t
+                whole = (wb[big], ws[big], wc[big])
+        self.last_tiled = use_tiles
+        self.last_tile_size = t if use_tiles else None
+        if use_tiles:
+            origins = self._tile_origins(orig_h, orig_w, t)
+            tiles = [frame[y:y + t, x:x + t] for y, x in origins]
+            crops = [frame] + tiles
             offsets = [(0, 0)] + origins
-            parts = self._predict_crops(crops, apply_clahe=preprocess)
+            if whole is None:
+                parts = self._predict_crops(crops, apply_clahe=preprocess)
+            else:  # adaptive: the whole frame was already run, add the tiles
+                parts = [whole] + self._predict_crops(tiles, apply_clahe=preprocess)
             all_boxes, all_scores, all_cls, all_trunc = [], [], [], []
             for crop, (oy, ox), (b, s, c) in zip(crops, offsets, parts):
                 if not len(b):
@@ -363,7 +444,8 @@ class OnnxFingerlingDetector:
             keep = self._nms(boxes_f, scores_f, None)  # agnostic: one fish, one box
             keep = self._suppress_contained(boxes_f, keep, self.containment_threshold)
         else:
-            boxes_f, scores_f, cls_ids_f = self._predict_crops([frame], apply_clahe=preprocess)[0]
+            boxes_f, scores_f, cls_ids_f = (whole if whole is not None
+                                            else self._predict_crops([frame], apply_clahe=preprocess)[0])
             if not len(boxes_f):
                 return []
             keep = self._nms(boxes_f, scores_f, cls_ids_f)
@@ -499,7 +581,12 @@ class TwoStageDetector:
     def detect(self, frame: np.ndarray, preprocess: bool = True,
                tiled: Optional[bool] = None) -> List[Dict[str, Any]]:
         fish = self.counter.detect(frame, preprocess=preprocess, tiled=tiled)
-        graded = (self.grader.detect(frame, preprocess=preprocess, tiled=tiled)
+        # The grader follows the counter's tiling decision and tile size (adaptive auto
+        # decides per image), so it sees the fish at the same scale and costs no more tiles.
+        tiled = getattr(self.counter, "last_tiled", tiled)
+        t = getattr(self.counter, "last_tile_size", None) if tiled is True else None
+        kw = {"tile_size": t} if t else {}
+        graded = (self.grader.detect(frame, preprocess=preprocess, tiled=tiled, **kw)
                   if self.grader and fish else [])
         gboxes = np.array([g["bbox"] for g in graded], dtype=float).reshape(-1, 4)
         used = np.zeros(len(graded), bool)

@@ -138,5 +138,97 @@ class TwoStageTests(unittest.TestCase):
         self.assertEqual([d["class_name"] for d in out], ["unknown", "unknown"])
 
 
+class AdaptiveTilingTests(unittest.TestCase):
+    """Counting model: in auto mode, tile a large image only when the fish are small."""
+
+    def _detector(self, whole_boxes):
+        d = make_detector(tiling_mode="auto")
+        d.adaptive_min_fish_px = 30
+        d.adaptive_target_px = 50
+        d.clahe = False
+        calls = []
+
+        def fake(crops, apply_clahe):
+            calls.append((len(crops), apply_clahe))
+            if len(calls) == 1:  # the whole frame
+                b = np.array(whole_boxes, np.float32).reshape(-1, 4)
+                return [(b, np.full(len(b), 0.9, np.float32), np.zeros(len(b), int))]
+            return [(np.zeros((0, 4), np.float32), np.zeros(0, np.float32), np.zeros(0, int))
+                    for _ in crops]
+        d._predict_crops = fake
+        return d, calls
+
+    def test_large_fish_on_whole_frame_no_tiles(self):
+        # 4000 px wide photo: a 400 px fish is 64 px at network scale, so tiles are not needed.
+        d, calls = self._detector([[100, 100, 500, 180], [800, 800, 1200, 880]])
+        out = d.detect(np.zeros((3000, 4000, 3), np.uint8), tiled="auto")
+        self.assertEqual(len(out), 2)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(d.last_tiled)
+
+    def test_small_fish_on_whole_frame_adds_tiles_once(self):
+        # 100 px fish in a 4000 px photo: 16 px at network scale, so tile.
+        d, calls = self._detector([[100, 100, 200, 130]])
+        out = d.detect(np.zeros((3000, 4000, 3), np.uint8), tiled="auto")
+        self.assertTrue(d.last_tiled)
+        self.assertEqual(len(calls), 2)  # whole frame once, then the tiles (not the frame again)
+        # Tiles sized so the 100 px fish reaches the network at ~50 px: 640 * 100 / 50 = 1280.
+        self.assertEqual(d.last_tile_size, 1280)
+        self.assertEqual(calls[1][0], len(d._tile_origins(3000, 4000, 1280)))
+        self.assertEqual(len(out), 1)  # the whole-frame fish is kept
+
+    def test_tiling_drops_loose_small_whole_frame_boxes_keeps_big_fish(self):
+        # Whole frame: small fish (loose low-res boxes) and one fish too big for a tile.
+        d, calls = self._detector([[100, 100, 200, 130], [2400, 300, 2500, 330], [3000, 2500, 3100, 2530],
+                                   [1000, 1000, 2000, 1400]])
+        d.adaptive_keep_whole_frac = 0.5
+        tile_hits = {}
+
+        def fake(crops, apply_clahe, _orig=d._predict_crops):
+            if len(calls) == 0:
+                return _orig(crops, apply_clahe)
+            calls.append((len(crops), apply_clahe))
+            out = []
+            for i, _ in enumerate(crops):  # the first tile sees the small fish sharply
+                b = np.array([[104, 102, 204, 128]] if i == 0 else [], np.float32).reshape(-1, 4)
+                out.append((b, np.full(len(b), 0.8, np.float32), np.zeros(len(b), int)))
+            tile_hits["n"] = len(crops)
+            return out
+        d._predict_crops = fake
+        out = d.detect(np.zeros((3000, 4000, 3), np.uint8), tiled="auto")
+        self.assertTrue(d.last_tiled)
+        boxes = sorted(x["bbox"] for x in out)
+        self.assertEqual(boxes, [[104, 102, 204, 128], [1000, 1000, 2000, 1400]])
+
+    def test_nothing_found_on_large_image_not_tiled(self):
+        # Empty scenes: tiles would only add false fish (measured on background images).
+        d, calls = self._detector([])
+        self.assertEqual(d.detect(np.zeros((3000, 4000, 3), np.uint8), tiled="auto"), [])
+        self.assertFalse(d.last_tiled)
+        self.assertEqual(len(calls), 1)
+
+    def test_small_image_never_tiled(self):
+        d, calls = self._detector([])
+        d.detect(np.zeros((720, 1200, 3), np.uint8), tiled="auto")
+        self.assertFalse(d.last_tiled)
+        self.assertEqual(len(calls), 1)
+
+    def test_clahe_off_for_counting_model(self):
+        d, calls = self._detector([[0, 0, 50, 20]])
+        d.detect(np.zeros((100, 100, 3), np.uint8))  # preprocess defaults to True
+        self.assertFalse(calls[0][1])
+
+    def test_grader_follows_counter_tiling_decision(self):
+        d, _ = self._detector([[100, 100, 500, 180]])
+        seen = {}
+
+        class Grader(_Fake):
+            def detect(self, frame, preprocess=True, tiled=None):
+                seen["tiled"] = tiled
+                return []
+        TwoStageDetector(d, Grader([])).detect(np.zeros((3000, 4000, 3), np.uint8), tiled="auto")
+        self.assertIs(seen["tiled"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

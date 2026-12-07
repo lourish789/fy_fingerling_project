@@ -171,6 +171,7 @@ class FingerlingCounter:
         # Detector — lazy import so torch/ultralytics are never loaded on Render
         # (where only models/best.onnx is present and requirements-prod.txt
         # contains onnxruntime but NOT torch or ultralytics).
+        self.video_detector = None  # set below only when video should use a different model
         weights = str(self.weights_path or '')
         if weights.lower().endswith('.onnx'):
             from models.onnx_detector import OnnxFingerlingDetector, TwoStageDetector
@@ -198,12 +199,18 @@ class FingerlingCounter:
                     counter_path,
                     confidence_threshold=counter_cfg.get('confidence_threshold', 0.35),
                     tiling_mode=tiling.get('video', 'off'),
+                    clahe=bool(counter_cfg.get('clahe', False)),
+                    adaptive_min_fish_px=tiling.get('adaptive_min_fish_px', 30),
                     **common,
                 )
                 self.detector = TwoStageDetector(
                     counting_model,
                     grader if counter_cfg.get('grade_stages', True) else None,
                 )
+                # Live video keeps the validated channel-counter model unless enabled.
+                if not counter_cfg.get('video', False):
+                    self.video_detector = grader
+                    self._two_stage_detector = self.detector
             else:
                 if counter_path:
                     print(f"Note: counter model {counter_path} not found; using {Path(weights).name} alone.")
@@ -536,34 +543,47 @@ class FingerlingCounter:
             return None
         return (x1, y1, x2, y2)
 
-    def _detect(self, frame: np.ndarray, tiled: Optional[bool]) -> List[Dict[str, Any]]:
+    def _detect(self, frame: np.ndarray, tiled: Optional[bool], video: bool = False) -> List[Dict[str, Any]]:
+        detector = self.detector
+        # Video uses the grader alone, but only while self.detector is still the two-stage
+        # detector built at start-up (a detector swapped in later is used as is).
+        if (video and getattr(self, 'video_detector', None) is not None
+                and detector is getattr(self, '_two_stage_detector', None)):
+            detector = self.video_detector
         if tiled is None:
-            return self.detector.detect(frame)
+            return detector.detect(frame)
         try:
-            return self.detector.detect(frame, tiled=tiled)
+            return detector.detect(frame, tiled=tiled)
         except TypeError:  # detectors without tiling support (PyTorch path, fallback)
-            return self.detector.detect(frame)
+            return detector.detect(frame)
 
-    def _image_tiled(self, image: np.ndarray) -> Optional[bool]:
-        """Tiling decision for still images: model.tiling.images = on / off / auto."""
+    def _image_tiled(self, image: np.ndarray) -> Any:
+        """Tiling for still images: model.tiling.images = on / off / auto.
+
+        "auto" is passed through: the ONNX detector tiles large images, and the
+        counting model does so only when the fish it finds are small (adaptive).
+        """
         mode = str(getattr(self, 'image_tiling', 'auto')).lower()
         if mode == 'on':
             return True
         if mode == 'off':
             return False
-        tile = int((self.config.get('model', {}).get('tiling', {}) or {}).get('tile_size', 640))
-        return max(image.shape[:2]) >= 2 * tile
+        if not hasattr(self.detector, 'should_tile') and not hasattr(self.detector, 'counter'):
+            tile = int((self.config.get('model', {}).get('tiling', {}) or {}).get('tile_size', 640))
+            return max(image.shape[:2]) >= 2 * tile
+        return 'auto'
 
-    def _detect_with_roi(self, frame: np.ndarray, tiled: Optional[bool] = None) -> List[Dict[str, Any]]:
+    def _detect_with_roi(self, frame: np.ndarray, tiled: Optional[bool] = None,
+                         video: bool = False) -> List[Dict[str, Any]]:
         """Run detector on configured channel ROI (if any) and map boxes back to full frame."""
         frame_h, frame_w = frame.shape[:2]
         roi = self._resolve_roi(frame_w, frame_h)
         if roi is None:
-            return self._detect(frame, tiled)
+            return self._detect(frame, tiled, video)
 
         rx1, ry1, rx2, ry2 = roi
         cropped = frame[ry1:ry2, rx1:rx2]
-        detections = self._detect(cropped, tiled)
+        detections = self._detect(cropped, tiled, video)
         mapped: List[Dict[str, Any]] = []
         for det in detections:
             d = dict(det)
@@ -585,7 +605,7 @@ class FingerlingCounter:
             Processing results dictionary.
         """
         # Detect fingerlings (optionally masked to configured channel ROI)
-        detections = self._detect_with_roi(frame)
+        detections = self._detect_with_roi(frame, video=True)
         
         # Update tracker
         tracks = self.tracker.update(detections)

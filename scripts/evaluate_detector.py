@@ -14,6 +14,10 @@ invents, so every class is treated as "fish" here:
     python scripts/evaluate_detector.py --model models/best.onnx --tiling on --conf 0.35
     python scripts/evaluate_detector.py --model models/fish_counter.onnx --tiling auto --out report.json
 
+The counting model as the app runs it (no CLAHE, adaptive tiling):
+
+    python scripts/evaluate_detector.py --model models/fish_counter.onnx --conf 0.3 --no-clahe         --tiling auto --adaptive-min-fish-px 30
+
 Sets (YOLO layout, images/ + labels/ side by side) default to the ones built by
 scripts/build_robust_dataset.py. Add more with --set NAME=IMAGES_DIR.
 """
@@ -116,7 +120,10 @@ def main():
     ap.add_argument("--conf", type=float, default=0.5)
     ap.add_argument("--tiling", choices=["off", "on", "auto"], default="off")
     ap.add_argument("--tile-size", type=int, default=640)
-    ap.add_argument("--no-clahe", action="store_true")
+    ap.add_argument("--no-clahe", action="store_true",
+                    help="no CLAHE (use for the counting model, as the app does: model.counter.clahe false)")
+    ap.add_argument("--adaptive-min-fish-px", type=float, default=0,
+                    help="with --tiling auto: adaptive tiling as in the app (model.tiling.adaptive_min_fish_px, 30)")
     ap.add_argument("--set", action="append", default=[], help="NAME=IMAGES_DIR (YOLO layout)")
     ap.add_argument("--only", nargs="*", help="evaluate only these set names")
     ap.add_argument("--limit", type=int, default=0, help="max images per set (0 = all)")
@@ -131,10 +138,9 @@ def main():
         sets = {k: v for k, v in sets.items() if k in args.only}
 
     det = OnnxFingerlingDetector(str(args.model), confidence_threshold=args.conf,
-                                 tiling_mode=args.tiling, tile_size=args.tile_size)
-    if args.no_clahe:
-        orig = det.detect
-        det.detect = lambda f, preprocess=True, tiled=None: orig(f, preprocess=False, tiled=tiled)
+                                 tiling_mode=args.tiling, tile_size=args.tile_size,
+                                 clahe=not args.no_clahe,
+                                 adaptive_min_fish_px=args.adaptive_min_fish_px or None)
 
     rows = []
     for name, folder in sets.items():
