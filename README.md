@@ -121,7 +121,7 @@ fingerling_counting_model/
 ├── requirements-prod.txt       ← Minimal production dependencies (no PyTorch)
 ├── Procfile                    ← Render start command
 ├── render.yaml                 ← Render service definition
-├── vercel.json                 ← Vercel routing config
+├── frontend/vercel.json        ← Vercel build and routing config
 └── .gitignore                  ← Excludes .venv, data, runs, videos, notebooks
 ```
 
@@ -255,17 +255,19 @@ Use [UptimeRobot](https://uptimerobot.com) (free) to ping
 
 ## 6. Deploying the Frontend (Vercel)
 
-`vercel.json` builds `web/` and serves `web/dist`. It also forwards `/api/auth/*`
+`frontend/vercel.json` builds `web/` and serves the result. (`frontend/` holds only
+the Vercel config; the app is in `web/`.) It also forwards `/api/auth/*`
 to the Render backend, so the sign-in cookie is first-party (Safari blocks the
 third-party kind).
 
 1. [Create a Vercel account](https://vercel.com) and import the repository.
-2. **Project Settings → General**: Framework Preset *Other*, Root Directory blank.
-   Build, install and output settings come from `vercel.json`.
+2. **Project Settings → General**: Framework Preset *Other*, Root Directory `frontend`,
+   and keep *Include files outside the root directory in the Build Step* on.
+   Build, install and output settings come from `frontend/vercel.json`.
 3. **Project Settings → Environment Variables**: `VITE_API_URL` =
    `https://aquacount-backend.onrender.com` (the build fails without it).
 4. If your Render service has another name, replace `aquacount-backend.onrender.com`
-   in `vercel.json` (the `/api/auth` rewrite and the Content-Security-Policy).
+   in `frontend/vercel.json` (the `/api/auth` rewrite and the Content-Security-Policy).
 5. Set the deployment branch to **`dev`** and **Deploy**.
 6. On Render, set `APP_URL` and `CORS_ORIGINS` to the Vercel address.
 
@@ -386,7 +388,7 @@ git add \
   requirements-prod.txt \
   Procfile \
   render.yaml \
-  vercel.json \
+  frontend/ \
   .gitignore \
   README.md
 

@@ -239,7 +239,7 @@ demo builds; normal builds do not contain it.
 2. **Render:** deploy with `render.yaml`. `JWT_SECRET` is generated for you. Set
    `APP_URL` and `CORS_ORIGINS` to the Vercel address.
 3. **Vercel:** set `VITE_API_URL` to the Render URL and deploy. If your Render service
-   name differs, edit `vercel.json` (the `/api/auth` rewrite and the CSP).
+   name differs, edit `frontend/vercel.json` (the `/api/auth` rewrite and the CSP).
 4. **Google sign-in (optional):** Google Cloud Console → APIs & Services → Credentials
    → *Create OAuth client ID* → *Web application*. Under **Authorised JavaScript origins**,
    add `https://<your-app>.vercel.app` and `http://localhost:5173` (plus

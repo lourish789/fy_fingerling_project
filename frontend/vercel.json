@@ -2,9 +2,9 @@
   "version": 2,
   "name": "aquacount-frontend",
   "framework": null,
-  "installCommand": "cd web && npm ci",
-  "buildCommand": "cd web && npm run build",
-  "outputDirectory": "web/dist",
+  "installCommand": "cd ../web && npm ci",
+  "buildCommand": "cd ../web && npm run build && rm -rf ../frontend/dist && cp -r dist ../frontend/dist",
+  "outputDirectory": "dist",
   "rewrites": [
     { "source": "/api/auth/:path*", "destination": "https://aquacount-backend.onrender.com/api/auth/:path*" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }

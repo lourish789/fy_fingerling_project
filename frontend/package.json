@@ -1,0 +1,8 @@
+{
+  "name": "aquacount",
+  "private": true,
+  "description": "Not a Node project. The Vercel project's Root Directory is frontend/, so Vercel reads its config (vercel.json) and the Node.js version from this folder. The web app itself is in ../web (see web/package.json); the build copies web/dist here.",
+  "engines": {
+    "node": "22.x"
+  }
+}
